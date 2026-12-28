@@ -17,7 +17,7 @@ breadth shows a genuinely broad uptrend, always capped well under the
 25% weight limit so a gap-up fill cannot breach max_weight.  Hourly
 exits: momentum score collapse, a 6% stop from average cost, or a 5.5%
 trailing stop from the peak close since entry.  A drawdown circuit
-breaker flattens everything if equity falls 21% from its peak,
+breaker flattens everything if equity falls 19% from its peak,
 protecting the 25% max-drawdown guardrail.  Round-trip costs are
 material (10 bps fee + 5 bps slippage + pool impact, roughly 26 bps
 per fill at these sizes), so the bot trades rarely and small unless
@@ -57,14 +57,15 @@ MAX_WEIGHT = 0.238            # hard ceiling, safely under the 25% cap
 TOPUP_MIN_FRAC = 0.015        # ignore top-ups smaller than this of equity
 STOP_LOSS = 0.06              # exit if close is 6% below average cost
 TRAIL_STOP = 0.055            # exit if close is 5.5% below peak close
-DRAWDOWN_HALT = 0.21          # flatten + stop buying at 21% peak drawdown
+DRAWDOWN_HALT = 0.19          # flatten + stop buying at 19% peak drawdown
+HARD_CAP_WEIGHT = 0.245       # trim any symbol above this, any bar
 MIN_TRADES = 8                # guardrail minimum trade count
 FILLER_START_SEQ = 24         # start topping up trade count from here
 FILLER_FORCE_SEQ = 42         # run filler alongside other orders from here
 FILLER_NOTIONAL_USD = 60.0
 BUY_MAX_SLIPPAGE_BPS = 300    # wide enough to survive a gap-up open
 SELL_MAX_SLIPPAGE_BPS = 750   # exits must fill even on a gap down
-SELL_PROCEEDS_FACTOR = 0.94   # haircut on same-batch sell proceeds
+SELL_PROCEEDS_FACTOR = 0.90   # haircut on same-batch sell proceeds
 
 
 class Bot:
@@ -81,6 +82,7 @@ class Bot:
         self.peak_close = {}      # symbol -> peak close while held
         self.pending_ids = set()  # client_ids sent, fill not yet seen
         self.pending_symbols = set()
+        self.seen_fill_ids = set()  # filled client_ids, counted once
         self.last_order_seq = -10
         self.filled_trades = 0
         self.peak_equity = 0.0
@@ -275,6 +277,9 @@ class Bot:
             if cid in self.pending_ids:
                 self.pending_ids.discard(cid)
             if fill.get("status") == "filled":
+                if cid in self.seen_fill_ids:
+                    continue  # duplicate report: count each order once
+                self.seen_fill_ids.add(cid)
                 self.filled_trades += 1
                 if cid == self.filler_buy_id:
                     try:
@@ -380,6 +385,23 @@ class Bot:
                     sells.append((sym, sell_qty))
                     exited.add(sym)
 
+        # Hard weight cap, checked every bar and separate from the
+        # rotation trim threshold: natural drift above 24.5% is cut
+        # back to the ceiling even between rotations.
+        if equity > 0:
+            for sym in sorted(positions):
+                if sym in self.pending_symbols or sym not in last_close or sym in exited:
+                    continue
+                strat_units = self.sellable_qty(sym, positions[sym][1])
+                strat_value = (strat_units / (10 ** self.qty_scale[sym])) * last_close[sym]
+                if strat_value > HARD_CAP_WEIGHT * equity:
+                    excess = strat_value - MAX_WEIGHT * equity
+                    qty_units = int((excess / last_close[sym]) * (10 ** self.qty_scale[sym]))
+                    qty_units = min(qty_units, strat_units)
+                    if qty_units > 0:
+                        sells.append((sym, qty_units))
+                        exited.add(sym)
+
         # Scheduled rotation.
         if trading_seq % REBALANCE_EVERY == 0 and ranked and equity > 0:
             eligible = [s for s in ranked
@@ -407,7 +429,12 @@ class Bot:
             for sym in target:
                 if sym in self.pending_symbols or sym in exited:
                     continue
-                current = positions.get(sym, (0.0, 0, 0.0))[0] * last_close[sym]
+                # Strategy value only: a live filler quantity in this
+                # symbol must not count as an existing position or
+                # bypass the closed market gate.
+                strat_units = self.sellable_qty(
+                    sym, positions.get(sym, (0.0, 0, 0.0))[1])
+                current = (strat_units / (10 ** self.qty_scale[sym])) * last_close[sym]
                 if current <= 0 and not gate_open:
                     continue  # market gate: no new positions
                 want = want_weight * equity
@@ -426,8 +453,13 @@ class Bot:
         orders = self.build_orders(seq, sells, buys, cash, positions, last_close)
         projected = self.filled_trades + len(self.pending_ids) + len(orders)
         if not orders or trading_seq >= FILLER_FORCE_SEQ:
+            # Filler shares the batch budget: strategy buys already
+            # placed this bar consume cash first.
+            spent = sum(int(o.get("notional_quote_units", "0") or 0)
+                        for o in orders if o["side"] == "buy")
+            free_cash = cash - spent / (10 ** self.quote_scale)
             extra = self.filler_orders(
-                seq, trading_seq, projected, cash, positions, last_close,
+                seq, trading_seq, projected, free_cash, positions, last_close,
                 ranked)
             order_symbols = {o["symbol"] for o in orders}
             for order in extra:
